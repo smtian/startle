@@ -951,6 +951,41 @@ fn train_masked(
         }
     }
     let max_codons = prepared.iter().flat_map(|p| p.orfs.iter().map(|o| (o.end - o.begin) / 3)).max().unwrap_or(0);
+    let ig_counts = (learn && crate::coding::IG_NULL_LAMBDA > 0.0).then(|| {
+        let mut ig = crate::coding::IntergenicCounts::new(crate::coding::IG_NULL_ORDER);
+        let buf = crate::coding::IG_NULL_BUFFER_BP;
+        let mut intervals: Vec<(usize, usize)> = Vec::new();
+        for (i, (p, gs)) in prepared.iter().zip(genes).enumerate() {
+            if mask.is_some_and(|m| !m[i]) {
+                continue;
+            }
+            intervals.clear();
+            intervals.extend(gs.iter().map(|s| (s.gene.left, s.gene.right)));
+            intervals.sort_unstable();
+            let mut prev = 0usize;
+            for &(a, b) in &intervals {
+                if a <= prev {
+                    prev = prev.max(b);
+                } else {
+                    let ig_a = if prev > 0 { prev + buf } else { 0 };
+                    let ig_b = a.saturating_sub(buf);
+                    if ig_b > ig_a {
+                        ig.add_segment(&p.enc[0].bases, ig_a, ig_b);
+                    }
+                    prev = b;
+                }
+            }
+            let ig_a = if prev > 0 { prev + buf } else { 0 };
+            let ig_b = p.seq.len();
+            if ig_b > ig_a {
+                ig.add_segment(&p.enc[0].bases, ig_a, ig_b);
+            }
+        }
+        ig
+    });
+    let coding = counts.model_with_ig(ig_counts.as_ref(), crate::coding::IG_NULL_LAMBDA);
+    let bg_stops = counts.bg_stop_probs(code);
+    let coding_start_mass = counts.coding_start_mass(code);
     let length_probe = if features.length && learn { lengths.model() } else { LengthModel::flat() };
     let generative_active = features.generative && learn && length_probe.params().is_some() && pairs.apart_pairs() >= adjacency::MIN_PAIRS;
     let classes = if features.context_mix { UPSTREAM_CLASSES } else { 1 };
@@ -966,7 +1001,6 @@ fn train_masked(
     };
     let limit = prev.and_then(|prev| prev.model.adjacency.as_ref()).map_or(Some(MAX_OVERLAP), Adjacency::limit);
     let typical_share = if features.stopfree {
-        let coding = counts.model();
         let filt_p: Vec<&Prepared> = prepared
             .iter()
             .enumerate()
@@ -999,7 +1033,7 @@ fn train_masked(
         eb_prior: None,
         comment: None,
     };
-    let mut model = build_model(&trained, code, max_codons);
+    let mut model = build_model_with_coding(&trained, code, max_codons, coding, bg_stops, coding_start_mass);
     // Keep the exact fitted ContextModel (avoids +1/-1 float round-trip drift).
     model.context = context;
     (model, trained)

@@ -20,6 +20,194 @@ use crate::code::{Encoded, GeneticCode, NO_BASE, codon_index};
 /// Number of hexamers: two codons, 64 × 64.
 pub const N_HEXAMERS: usize = 4096;
 
+/// Active order of the explicit aperiodic intergenic Markov null model
+/// (`2` or `3`; all context bases lie strictly inside a single hexamer).
+pub const IG_NULL_ORDER: usize = 2;
+
+/// Blending weight `λ` between the 6-frame background null `P_bg` and the
+/// explicit intergenic Markov null `P_ig^(k)` in log space.
+pub const IG_NULL_LAMBDA: f64 = 0.50;
+
+/// Boundary buffer (bp) excluded from both ends of each intergenic region
+/// adjacent to a predicted gene.
+pub const IG_NULL_BUFFER_BP: usize = 30;
+
+/// Minimum single-strand effective intergenic length (bp) required to enable
+/// intergenic null blending; below this threshold `λ` falls back to `0`.
+pub const MIN_IG_BP: usize = 20_000;
+
+/// Compile-time reverse-complement map for 6-bit trinucleotides (`k = 2`).
+const RC_TRI: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut x = 0usize;
+    while x < 64 {
+        let mut v = x;
+        let mut rc = 0usize;
+        let mut i = 0;
+        while i < 3 {
+            rc = (rc << 2) | (3 - (v & 3));
+            v >>= 2;
+            i += 1;
+        }
+        t[x] = rc as u8;
+        x += 1;
+    }
+    t
+};
+
+/// Compile-time reverse-complement map for 8-bit tetranucleotides (`k = 3`).
+const RC_TETRA: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut x = 0usize;
+    while x < 256 {
+        let mut v = x;
+        let mut rc = 0usize;
+        let mut i = 0;
+        while i < 4 {
+            rc = (rc << 2) | (3 - (v & 3));
+            v >>= 2;
+            i += 1;
+        }
+        t[x] = rc as u8;
+        x += 1;
+    }
+    t
+};
+
+/// Both-strand symmetric `(k + 1)`-mer counts collected from unlabeled
+/// intergenic segments (`k` in `{2, 3}`).
+#[derive(Clone, Debug)]
+pub struct IntergenicCounts {
+    order: usize,
+    counts: [u64; 256],
+    bp: usize,
+}
+
+impl IntergenicCounts {
+    /// Create empty intergenic counts for Markov order `order` (`2` or `3`).
+    pub fn new(order: usize) -> Self {
+        assert!(order == 2 || order == 3, "intergenic Markov order must be 2 or 3");
+        IntergenicCounts { order, counts: [0; 256], bp: 0 }
+    }
+
+    /// Markov order `k`.
+    pub fn order(&self) -> usize {
+        self.order
+    }
+
+    /// Total single-strand effective intergenic bases counted.
+    pub fn bp(&self) -> usize {
+        self.bp
+    }
+
+    /// Count all valid `(k + 1)`-mers in `fwd_bases[start..end]` and their
+    /// reverse complements (exact match to scanning both strands).
+    pub fn add_segment(&mut self, fwd_bases: &[u8], start: usize, end: usize) {
+        if end <= start {
+            return;
+        }
+        let k = self.order;
+        let k1 = k + 1;
+        let n_states = 1usize << (2 * k1);
+        let mask = n_states - 1;
+        self.bp += end - start;
+        if end - start < k1 {
+            return;
+        }
+        let mut local = [0u64; 256];
+        let mut idx = 0usize;
+        let mut run = 0usize;
+        for &bc in &fwd_bases[start..end] {
+            if bc != NO_BASE {
+                idx = ((idx << 2) | (bc as usize & 3)) & mask;
+                run += 1;
+                if run >= k1 {
+                    local[idx] += 1;
+                }
+            } else {
+                run = 0;
+                idx = 0;
+            }
+        }
+        if k == 2 {
+            for (x, &c) in local[..64].iter().enumerate() {
+                if c != 0 {
+                    self.counts[x] += c;
+                    self.counts[RC_TRI[x] as usize] += c;
+                }
+            }
+        } else {
+            for (x, &c) in local.iter().enumerate() {
+                if c != 0 {
+                    self.counts[x] += c;
+                    self.counts[RC_TETRA[x] as usize] += c;
+                }
+            }
+        }
+    }
+
+    /// Compute `(ig_codon_lp[64], ig_hex_trans_lp[4096])` with Laplace
+    /// smoothing `alpha = 1.0`.
+    fn log_probs(&self) -> ([f64; 64], Box<[f64; N_HEXAMERS]>) {
+        let mut codon_lp = [0.0f64; 64];
+        let mut hex_trans_lp = Box::new([0.0f64; N_HEXAMERS]);
+        if self.order == 2 {
+            let mut trans_lp = [0.0f64; 64];
+            let mut tot = 64.0f64;
+            for &cnt in &self.counts[..64] {
+                tot += cnt as f64;
+            }
+            let inv_tot = 1.0 / tot;
+            for c in 0..64 {
+                codon_lp[c] = fast_ln((self.counts[c] as f64 + 1.0) * inv_tot);
+            }
+            for ctx in 0..16 {
+                let base = ctx << 2;
+                let row = (self.counts[base]
+                    + self.counts[base + 1]
+                    + self.counts[base + 2]
+                    + self.counts[base + 3]) as f64
+                    + 4.0;
+                let inv_row = 1.0 / row;
+                for b in 0..4 {
+                    trans_lp[base + b] = fast_ln((self.counts[base + b] as f64 + 1.0) * inv_row);
+                }
+            }
+            for h in 0..N_HEXAMERS {
+                hex_trans_lp[h] =
+                    trans_lp[(h >> 4) & 0x3f] + trans_lp[(h >> 2) & 0x3f] + trans_lp[h & 0x3f];
+            }
+        } else {
+            let mut trans_lp = [0.0f64; 256];
+            let mut first = [0.0f64; 64];
+            let mut tot = 0.0f64;
+            for (ctx, slot) in first.iter_mut().enumerate() {
+                let base = ctx << 2;
+                let row = (self.counts[base]
+                    + self.counts[base + 1]
+                    + self.counts[base + 2]
+                    + self.counts[base + 3]) as f64
+                    + 4.0;
+                *slot = row;
+                tot += row;
+                let inv_row = 1.0 / row;
+                for b in 0..4 {
+                    trans_lp[base + b] = fast_ln((self.counts[base + b] as f64 + 1.0) * inv_row);
+                }
+            }
+            let inv_tot = 1.0 / tot;
+            for c in 0..64 {
+                codon_lp[c] = fast_ln(first[c] * inv_tot);
+            }
+            for h in 0..N_HEXAMERS {
+                hex_trans_lp[h] =
+                    trans_lp[(h >> 4) & 0xff] + trans_lp[(h >> 2) & 0xff] + trans_lp[h & 0xff];
+            }
+        }
+        (codon_lp, hex_trans_lp)
+    }
+}
+
 /// Compile-time reverse-complement map for 12-bit hexamers (A=0, C=1, G=2, T=3).
 const RC_HEX: [u16; N_HEXAMERS] = {
     let mut t = [0u16; N_HEXAMERS];
@@ -494,6 +682,37 @@ impl HexamerCounts {
             ln_pi: 0.0,
             ln_1m_pi: f64::NEG_INFINITY,
         }
+    }
+
+    /// As [`Self::model`], algebraically folding an explicit aperiodic
+    /// intergenic Markov null `P_ig^(k)` with weight `lambda` into
+    /// `codon_llr` and `transition_llr` at build time (zero hot-loop cost).
+    /// When `ig` is `None`, `ig.bp() < MIN_IG_BP`, or `lambda == 0.0`,
+    /// returns [`Self::model`] identically.
+    pub fn model_with_ig(&self, ig: Option<&IntergenicCounts>, lambda: f64) -> CodingModel {
+        let mut model = self.model();
+        let Some(ig) = ig else {
+            return model;
+        };
+        if ig.bp() < MIN_IG_BP || lambda == 0.0 {
+            return model;
+        }
+        let tb = self.background.iter().sum::<u64>() as f64 + N_HEXAMERS as f64;
+        let inv_tb = 1.0 / tb;
+        let mut first_b = [0.0f64; 64];
+        for h in 0..N_HEXAMERS {
+            first_b[h >> 6] += self.background[h] as f64 + 1.0;
+        }
+        let (ig_codon_lp, ig_trans_lp) = ig.log_probs();
+        for c in 0..64 {
+            let bg_codon_lp = fast_ln(first_b[c] * inv_tb);
+            model.codon_llr[c] -= lambda * (ig_codon_lp[c] - bg_codon_lp);
+        }
+        for h in 0..N_HEXAMERS {
+            let bg_trans_lp = fast_ln((self.background[h] as f64 + 1.0) / first_b[h >> 6]);
+            model.transition_llr[h] -= lambda * (ig_trans_lp[h] - bg_trans_lp);
+        }
+        model
     }
 
     /// Precompute prior arrays for fast repeated conjugate MAP adaptation
@@ -1933,6 +2152,103 @@ mod tests {
                     before = Some((counts, ll));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn intergenic_counts_symmetry_and_model_folding() {
+        let seq = b"ACGTTGCAACGTTACGTCCGGNNAATTCGGAACGTACGTAGCTTAGCTAG".to_vec();
+        let rc = crate::orfs::reverse_complement(&seq);
+        let ef = Encoded::new(&seq);
+        let er = Encoded::new(&rc);
+        for k in [2usize, 3usize] {
+            let mut ig = IntergenicCounts::new(k);
+            ig.add_segment(&ef.bases, 0, ef.bases.len());
+            assert_eq!(ig.bp(), seq.len());
+            // Reference direct count across both strands
+            let k1 = k + 1;
+            let n_states = 1usize << (2 * k1);
+            let mask = n_states - 1;
+            let mut want = vec![0u64; n_states];
+            for enc in [&ef, &er] {
+                let mut idx = 0usize;
+                let mut run = 0usize;
+                for &b in &enc.bases {
+                    if b != NO_BASE {
+                        idx = ((idx << 2) | b as usize) & mask;
+                        run += 1;
+                        if run >= k1 {
+                            want[idx] += 1;
+                        }
+                    } else {
+                        run = 0;
+                        idx = 0;
+                    }
+                }
+            }
+            assert_eq!(&ig.counts[..n_states], want.as_slice(), "k={k}");
+        }
+
+        // Guard: ig.bp < MIN_IG_BP or lambda == 0 matches model() bit-for-bit.
+        let mut hc = HexamerCounts::new();
+        hc.add_background_both_strands(&ef);
+        hc.add_coding_encoded(&ef, 0, 18);
+        let base_m = hc.model();
+        let mut small_ig = IntergenicCounts::new(3);
+        small_ig.add_segment(&ef.bases, 0, ef.bases.len());
+        let guarded = hc.model_with_ig(Some(&small_ig), 0.5);
+        assert_eq!(base_m.codon_llr, guarded.codon_llr);
+        assert_eq!(base_m.transition_llr, guarded.transition_llr);
+
+        // With ig.bp >= MIN_IG_BP, verify exact algebraic equivalence on a multi-codon sequence.
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let big: Vec<u8> = (0..22_000)
+            .map(|_| {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                b"ACGT"[((rng >> 33) & 3) as usize]
+            })
+            .collect();
+        let big_enc = Encoded::new(&big);
+        let mut hc2 = HexamerCounts::new();
+        hc2.add_background_both_strands(&big_enc);
+        hc2.add_coding_encoded(&big_enc, 0, 900);
+        let m_base = hc2.model();
+        let test_seq = Encoded::new(b"ATGAAAGGGCCCTTTGCTACGTAC");
+        let base_score = m_base.score_span_encoded(&test_seq, 0, 24);
+        let (bg_c, bg_t) = hc2.bg_chain();
+        let bg_ll = {
+            let mut s = bg_c[test_seq.codon(0).unwrap()];
+            for pos in (0..21).step_by(3) {
+                s += bg_t[test_seq.hexamer(pos).unwrap()];
+            }
+            s
+        };
+        for k in [2usize, 3usize] {
+            let mut ig = IntergenicCounts::new(k);
+            ig.add_segment(&big_enc.bases, 0, big_enc.bases.len());
+            assert!(ig.bp() >= MIN_IG_BP);
+            let lam = 0.5;
+            let m_ig = hc2.model_with_ig(Some(&ig), lam);
+            let got = m_ig.score_span_encoded(&test_seq, 0, 24);
+            let (ig_c, _ig_t) = ig.log_probs();
+            // Direct base-by-base P_ig score of bases[3..24] given preceding k bases + codon_0 marginal
+            let mask = (1usize << (2 * k)) - 1;
+            let mut ig_ll = ig_c[test_seq.codon(0).unwrap()];
+            for p in 3..24 {
+                let mut ctx = 0usize;
+                for &bj in &test_seq.bases[(p - k)..p] {
+                    ctx = ((ctx << 2) | bj as usize) & mask;
+                }
+                let b = test_seq.bases[p] as usize;
+                let base = ctx << 2;
+                let row = (ig.counts[base] + ig.counts[base + 1] + ig.counts[base + 2] + ig.counts[base + 3]) as f64 + 4.0;
+                ig_ll += ((ig.counts[base + b] as f64 + 1.0) / row).ln();
+            }
+            let expect = base_score - lam * (ig_ll - bg_ll);
+            assert!((got - expect).abs() < 1e-9, "k={k}: got={got} expect={expect}");
+            let zero_lam = hc2.model_with_ig(Some(&ig), 0.0);
+            assert_eq!(m_base.codon_llr, zero_lam.codon_llr);
+            assert_eq!(m_base.transition_llr, zero_lam.transition_llr);
         }
     }
 }
