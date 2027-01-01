@@ -560,7 +560,7 @@ fn prodigal_subcommand_busybox_and_bank_cli() {
         .success());
     assert!(trn_path.exists());
     let trn_txt = std::fs::read_to_string(&trn_path).unwrap();
-    assert!(trn_txt.starts_with("startle-model v1\ncomment genome=g.fa\n"), "expected genome comment:\n{}", &trn_txt[..trn_txt.len().min(120)]);
+    assert!(trn_txt.starts_with("startle-model v2\ncomment genome=g.fa\n"), "expected genome comment:\n{}", &trn_txt[..trn_txt.len().min(120)]);
     assert!(Command::new(env!("CARGO_BIN_EXE_startle"))
         .args(["prodigal", "-q", "-i", fa.to_str().unwrap(), "-t", trn_path.to_str().unwrap(), "-f", "gff", "-o", gff_path.to_str().unwrap()])
         .status()

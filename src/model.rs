@@ -8,8 +8,10 @@
 //!   counts.
 //!
 //! The wire format is a self-contained, versioned plain-text format
-//! (`startle-model v1`) with full `f64` precision (`{:.17e}`) and no
-//! external dependencies, keeping the core library I/O-free and WASM-safe.
+//! (`startle-model v2` when carrying M1-v2 context or intergenic null stats;
+//! `startle-model v1` for legacy models) with full `f64` precision
+//! (`{:.17e}`) and no external dependencies, keeping the core library I/O-free
+//! and WASM-safe. Both `v1` and `v2` headers are accepted on read.
 
 use std::io::{BufRead, Read, Write};
 
@@ -17,16 +19,20 @@ use anyhow::{Context, Result, bail};
 
 use crate::adjacency::{AdjacencyCounts, N_BINS};
 use crate::baseline::MAX_OVERLAP;
-use crate::coding::{HexamerCounts, N_HEXAMERS};
+use crate::coding::{HexamerCounts, IntergenicCounts, N_HEXAMERS};
 use crate::context::{ContextStats, LEN as CTX_LEN, UP as CTX_UP, UPSTREAM_CLASSES};
 use crate::length::LengthCounts;
 use crate::predict::Features;
 use crate::starts::StartCounts;
 
-const HEADER: &str = "startle-model v1";
+const HEADER_V1: &str = "startle-model v1";
+const HEADER_V2: &str = "startle-model v2";
 const BANK_HEADER: &str = "startle-bank v1";
-/// Magic + version prefix for the compact binary bank encoding (`STBK\x01`).
+/// Magic + version prefix for the compact binary bank encoding (`STBK\x01`,
+/// legacy v1 30-bp context without M1 or intergenic null) and `STBK\x02`
+/// (with v2 35-bp context / M1-v2 / intergenic null).
 const BINARY_BANK_MAGIC: &[u8; 5] = b"STBK\x01";
+const BINARY_BANK_MAGIC_V2: &[u8; 5] = b"STBK\x02";
 
 /// Legacy `v1` context window geometry (30 bp upstream + 15 bp downstream).
 const CTX_UP_V1: usize = 30;
@@ -528,12 +534,16 @@ pub struct TrainedModel {
     pub overlap_limit: Option<usize>,
     /// Learned typical-coding mixture share `pi` when `features.stopfree` is on.
     pub typical_share: Option<f64>,
+    /// Optional explicit intergenic Markov null counts (Phase 2). Serialized
+    /// as `intergenic <order> <valid_transitions> <counts...>` in `v2` models;
+    /// legacy `v1` models without this block load as `None`.
+    pub intergenic: Option<IntergenicCounts>,
     /// Empirical Bayes prior strengths estimated from within-cluster dispersion
     /// (populated by [`Self::pool`]).
     pub eb_prior: Option<EmpiricalPrior>,
     /// Optional free-form provenance comment (e.g. source genome or pooled
     /// cluster members), serialized as optional `comment ...` lines after
-    /// `startle-model v1`.
+    /// the model header.
     pub comment: Option<String>,
 }
 
@@ -568,6 +578,7 @@ impl TrainedModel {
             adjacency: self.adjacency.scaled(factor),
             overlap_limit: self.overlap_limit,
             typical_share: self.typical_share,
+            intergenic: self.intergenic.as_ref().map(|ig| ig.scaled(factor)),
             eb_prior: self.eb_prior,
             comment: self.comment.clone(),
         }
@@ -627,6 +638,7 @@ impl TrainedModel {
             adjacency: self.adjacency.scaled(f_adj),
             overlap_limit: self.overlap_limit,
             typical_share: self.typical_share,
+            intergenic: None,
             eb_prior: self.eb_prior,
             comment: self.comment.clone(),
         };
@@ -635,6 +647,14 @@ impl TrainedModel {
 
     /// Merge `other`'s sufficient statistics into `self` (must share `table`
     /// and `features`).
+    ///
+    /// - **Context (`M1-v2`)**: [`ContextStats::merge`] clears any M1-v2
+    ///   parameters (`m1 = None`, `m1_diag = None`) and pools only the
+    ///   fixed-position 2-class counts.
+    /// - **Intergenic null (`intergenic`)**: counts are summed when both
+    ///   models carry `Some(IntergenicCounts)` with matching Markov order; if
+    ///   either model lacks IG stats or their orders differ, `self.intergenic`
+    ///   is cleared to `None` (falling back to the 6-frame background).
     pub fn merge(&mut self, other: &Self) -> Result<()> {
         if self.table != other.table {
             bail!("cannot pool models with different tables ({} vs {})", self.table, other.table);
@@ -664,6 +684,16 @@ impl TrainedModel {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
+        match (&mut self.intergenic, &other.intergenic) {
+            (Some(a), Some(b)) => {
+                if !a.merge(b) {
+                    self.intergenic = None;
+                }
+            }
+            _ => {
+                self.intergenic = None;
+            }
+        }
         Ok(())
     }
 
@@ -698,8 +728,9 @@ impl TrainedModel {
         Ok(acc)
     }
 
-    /// Serialize the model to a writer in the `startle-model v1` text format,
-    /// including an IEEE CRC32 checksum over all non-comment lines.
+    /// Serialize the model to a writer in text format (`startle-model v2` when
+    /// carrying M1-v2 context or intergenic null stats; `startle-model v1`
+    /// otherwise), including an IEEE CRC32 checksum over all non-comment lines.
     pub fn to_writer<W: Write>(&self, w: &mut W) -> Result<()> {
         let mut cw = CrcWriter::new(w);
         self.write_body(&mut cw)?;
@@ -718,7 +749,9 @@ impl TrainedModel {
     }
 
     fn write_body<W: Write>(&self, w: &mut W) -> Result<()> {
-        writeln!(w, "{HEADER}")?;
+        let is_v2 = self.intergenic.is_some()
+            || self.context.as_ref().is_some_and(|c| !c.legacy_v1 || c.m1.is_some());
+        writeln!(w, "{}", if is_v2 { HEADER_V2 } else { HEADER_V1 })?;
         if let Some(c) = &self.comment {
             write_comment(w, c)?;
         }
@@ -849,6 +882,13 @@ impl TrainedModel {
             }
             writeln!(w)?;
         }
+        if let Some(ig) = &self.intergenic {
+            write!(w, "intergenic {} {}", ig.order(), ig.valid_transitions())?;
+            for &c in ig.counts_slice() {
+                write!(w, " {c}")?;
+            }
+            writeln!(w)?;
+        }
         Ok(())
     }
 
@@ -872,8 +912,8 @@ impl TrainedModel {
         };
 
         let hdr = next(&mut r, &mut line)?;
-        if hdr != HEADER {
-            bail!("unsupported model header {hdr:?} (expected {HEADER:?})");
+        if hdr != HEADER_V1 && hdr != HEADER_V2 {
+            bail!("unsupported model header {hdr:?} (expected {HEADER_V1:?} or {HEADER_V2:?})");
         }
         let mut comment_lines = Vec::new();
         let table_line = loop {
@@ -1046,6 +1086,7 @@ impl TrainedModel {
 
         let mut eb_prior = None;
         let mut m1_parsed = None;
+        let mut intergenic = None;
         loop {
             let tail = next(&mut r, &mut line)?;
             if let Some(rest) = tail.strip_prefix("eb_prior ") {
@@ -1074,6 +1115,34 @@ impl TrainedModel {
                 m1_parsed = Some(
                     crate::context::M1Params::from_raw(has_c1, variant, &floats)
                         .ok_or_else(|| anyhow::anyhow!("invalid m1v2 parameters"))?,
+                );
+            } else if let Some(rest) = tail.strip_prefix("intergenic ") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() < 2 {
+                    bail!("invalid intergenic line: {tail:?}");
+                }
+                let order: usize = parts[0].parse().context("invalid intergenic order")?;
+                if order != 2 && order != 3 {
+                    bail!("invalid intergenic order {order} (expected 2 or 3)");
+                }
+                let valid_transitions = parse_count(parts[1], "intergenic")?;
+                let n_states = 1usize << (2 * (order + 1));
+                if parts.len() - 2 != n_states {
+                    bail!("invalid intergenic count length: expected {n_states}, got {}", parts.len() - 2);
+                }
+                let mut counts = Vec::with_capacity(n_states);
+                let mut total = 0u64;
+                for s in &parts[2..] {
+                    let c = parse_count(s, "intergenic")? as u64;
+                    total = total.checked_add(c).ok_or_else(|| anyhow::anyhow!("intergenic count overflow"))?;
+                    if total > MAX_TOTAL {
+                        bail!("intergenic counts total exceeds exact f64 range");
+                    }
+                    counts.push(c);
+                }
+                intergenic = Some(
+                    IntergenicCounts::from_raw(order, valid_transitions, &counts)
+                        .ok_or_else(|| anyhow::anyhow!("invalid intergenic parameters"))?,
                 );
             } else if let Some(rest) = tail.strip_prefix("checksum ") {
                 let expected = parse_crc32(rest)?;
@@ -1105,6 +1174,7 @@ impl TrainedModel {
             adjacency,
             overlap_limit,
             typical_share,
+            intergenic,
             eb_prior,
             comment,
         })
@@ -2308,7 +2378,7 @@ mod tests {
         // Raw binary roundtrip (serial, parallel, and chunked 2-byte reader).
         let mut bin = Vec::new();
         bank.to_binary_writer(&mut bin).unwrap();
-        assert!(bin.starts_with(BINARY_BANK_MAGIC));
+        assert!(bin.starts_with(BINARY_BANK_MAGIC) || bin.starts_with(BINARY_BANK_MAGIC_V2));
 
         for rt in [
             TrainedBank::from_bytes(&bin).unwrap(),
@@ -2353,5 +2423,81 @@ mod tests {
         let mut trailing = bin.clone();
         trailing.push(0);
         assert!(TrainedBank::from_bytes(&trailing).is_err());
+    }
+
+    #[test]
+    fn intergenic_v2_roundtrip_legacy_compat_and_merge_contract() {
+        let mut seq = Vec::new();
+        for _ in 0..30 {
+            seq.extend_from_slice(b"TTAATTAATTAAATG");
+            seq.extend_from_slice(&b"GCCGCTGCG".repeat(25));
+            seq.extend_from_slice(b"TAA");
+        }
+        let code = GeneticCode::new(11).unwrap();
+        let base = predict::predict(&[&seq], &code, Features::full(), 3).model.unwrap();
+
+        let mut rng = 0xdead_beef_cafe_babeu64;
+        let dna: Vec<u8> = (0..20_500)
+            .map(|_| {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                b"ACGT"[((rng >> 33) & 3) as usize]
+            })
+            .collect();
+        let enc = crate::code::Encoded::new(&dna);
+        let mut ig2 = IntergenicCounts::new(2);
+        ig2.add_segment(&enc.bases, 0, enc.bases.len());
+        let mut ig3 = IntergenicCounts::new(3);
+        ig3.add_segment(&enc.bases, 0, enc.bases.len());
+
+        // 1. Model with IG writes `startle-model v2` and roundtrips identically.
+        let mut with_ig = base.clone();
+        with_ig.intergenic = Some(ig2.clone());
+        let mut buf = Vec::new();
+        with_ig.to_writer(&mut buf).unwrap();
+        let txt = String::from_utf8(buf.clone()).unwrap();
+        assert!(txt.starts_with("startle-model v2\n"), "expected v2 header:\n{}", &txt[..txt.len().min(80)]);
+        assert!(txt.contains("\nintergenic 2 "), "missing intergenic block");
+        let rt = TrainedModel::from_reader(std::io::Cursor::new(&buf)).unwrap();
+        assert_eq!(rt.intergenic.as_ref(), Some(&ig2));
+
+        // 2. Legacy `startle-model v1` without `intergenic` block loads as `None`.
+        let legacy_txt: String = txt
+            .lines()
+            .filter(|l| !l.starts_with("intergenic ") && !l.starts_with("checksum "))
+            .map(|l| if l == "startle-model v2" { "startle-model v1" } else { l })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let legacy_rt = TrainedModel::from_reader(std::io::Cursor::new(legacy_txt.as_bytes())).unwrap();
+        assert!(legacy_rt.intergenic.is_none());
+
+        // 3. Reject malformed `intergenic` lines.
+        let bad_order = txt
+            .lines()
+            .filter(|l| !l.starts_with("checksum "))
+            .map(|l| if l.starts_with("intergenic ") { l.replacen("intergenic 2 ", "intergenic 4 ", 1) } else { l.to_string() })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        assert!(TrainedModel::from_reader(std::io::Cursor::new(bad_order.as_bytes())).is_err());
+
+        // 4. Merge contract: matching IG orders sum; missing or mismatched order clears to None.
+        let mut m_sum = with_ig.clone();
+        m_sum.merge(&with_ig).unwrap();
+        let merged_ig = m_sum.intergenic.as_ref().expect("matching IG orders must merge");
+        assert_eq!(merged_ig.valid_transitions(), ig2.valid_transitions() * 2);
+        assert_eq!(merged_ig.counts_slice()[0], ig2.counts_slice()[0] * 2);
+
+        let mut with_ig3 = base.clone();
+        with_ig3.intergenic = Some(ig3);
+        let mut m_mismatch = with_ig.clone();
+        m_mismatch.merge(&with_ig3).unwrap();
+        assert!(m_mismatch.intergenic.is_none(), "mismatched IG orders must clear to None");
+
+        let mut without_ig = base;
+        without_ig.intergenic = None;
+        let mut m_missing = with_ig;
+        m_missing.merge(&without_ig).unwrap();
+        assert!(m_missing.intergenic.is_none(), "Some + None IG merge must clear to None");
     }
 }

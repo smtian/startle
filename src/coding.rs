@@ -32,9 +32,10 @@ pub const IG_NULL_LAMBDA: f64 = 0.50;
 /// adjacent to a predicted gene.
 pub const IG_NULL_BUFFER_BP: usize = 30;
 
-/// Minimum single-strand effective intergenic length (bp) required to enable
-/// intergenic null blending; below this threshold `λ` falls back to `0`.
-pub const MIN_IG_BP: usize = 20_000;
+    /// Minimum single-strand valid `(k + 1)`-mer transition observations
+    /// required to enable intergenic null blending; below this threshold
+    /// `λ` falls back to `0`.
+    pub const MIN_IG_BP: usize = 20_000;
 
 /// Compile-time reverse-complement map for 6-bit trinucleotides (`k = 2`).
 const RC_TRI: [u8; 64] = {
@@ -76,18 +77,34 @@ const RC_TETRA: [u8; 256] = {
 
 /// Both-strand symmetric `(k + 1)`-mer counts collected from unlabeled
 /// intergenic segments (`k` in `{2, 3}`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IntergenicCounts {
     order: usize,
     counts: [u64; 256],
-    bp: usize,
+    valid_transitions: usize,
 }
 
 impl IntergenicCounts {
     /// Create empty intergenic counts for Markov order `order` (`2` or `3`).
     pub fn new(order: usize) -> Self {
         assert!(order == 2 || order == 3, "intergenic Markov order must be 2 or 3");
-        IntergenicCounts { order, counts: [0; 256], bp: 0 }
+        IntergenicCounts { order, counts: [0; 256], valid_transitions: 0 }
+    }
+
+    /// Reconstruct from raw serialized `(order, valid_transitions, counts)`.
+    /// Returns `None` if `order` is not `2` or `3` or `counts.len()` does not
+    /// match `4^(order + 1)`.
+    pub fn from_raw(order: usize, valid_transitions: usize, raw: &[u64]) -> Option<Self> {
+        if order != 2 && order != 3 {
+            return None;
+        }
+        let n_states = 1usize << (2 * (order + 1));
+        if raw.len() != n_states {
+            return None;
+        }
+        let mut counts = [0u64; 256];
+        counts[..n_states].copy_from_slice(raw);
+        Some(IntergenicCounts { order, counts, valid_transitions })
     }
 
     /// Markov order `k`.
@@ -95,9 +112,45 @@ impl IntergenicCounts {
         self.order
     }
 
-    /// Total single-strand effective intergenic bases counted.
-    pub fn bp(&self) -> usize {
-        self.bp
+    /// Total single-strand valid `(k + 1)`-mer transition observations
+    /// (excluding positions spanning `N`/ambiguous bases or segments shorter
+    /// than `k + 1`).
+    pub fn valid_transitions(&self) -> usize {
+        self.valid_transitions
+    }
+
+    /// Active raw counts slice of length `4^(order + 1)` (`64` for `k=2`, `256` for `k=3`).
+    pub fn counts_slice(&self) -> &[u64] {
+        let n_states = 1usize << (2 * (self.order + 1));
+        &self.counts[..n_states]
+    }
+
+    /// Add `other`'s counts into `self`. Returns `false` (leaving `self`
+    /// unchanged) if Markov orders differ.
+    pub fn merge(&mut self, other: &Self) -> bool {
+        if self.order != other.order {
+            return false;
+        }
+        let n_states = 1usize << (2 * (self.order + 1));
+        for (a, &b) in self.counts[..n_states].iter_mut().zip(&other.counts[..n_states]) {
+            *a += b;
+        }
+        self.valid_transitions += other.valid_transitions;
+        true
+    }
+
+    /// Scale all counts and `valid_transitions` by `factor` (rounded to integer).
+    pub fn scaled(&self, factor: f64) -> Self {
+        let n_states = 1usize << (2 * (self.order + 1));
+        let mut counts = [0u64; 256];
+        for (dst, &src) in counts[..n_states].iter_mut().zip(&self.counts[..n_states]) {
+            *dst = (src as f64 * factor).round() as u64;
+        }
+        IntergenicCounts {
+            order: self.order,
+            counts,
+            valid_transitions: (self.valid_transitions as f64 * factor).round() as usize,
+        }
     }
 
     /// Count all valid `(k + 1)`-mers in `fwd_bases[start..end]` and their
@@ -108,27 +161,29 @@ impl IntergenicCounts {
         }
         let k = self.order;
         let k1 = k + 1;
-        let n_states = 1usize << (2 * k1);
-        let mask = n_states - 1;
-        self.bp += end - start;
         if end - start < k1 {
             return;
         }
+        let n_states = 1usize << (2 * k1);
+        let mask = n_states - 1;
         let mut local = [0u64; 256];
         let mut idx = 0usize;
         let mut run = 0usize;
+        let mut added = 0usize;
         for &bc in &fwd_bases[start..end] {
             if bc != NO_BASE {
                 idx = ((idx << 2) | (bc as usize & 3)) & mask;
                 run += 1;
                 if run >= k1 {
                     local[idx] += 1;
+                    added += 1;
                 }
             } else {
                 run = 0;
                 idx = 0;
             }
         }
+        self.valid_transitions += added;
         if k == 2 {
             for (x, &c) in local[..64].iter().enumerate() {
                 if c != 0 {
@@ -687,14 +742,14 @@ impl HexamerCounts {
     /// As [`Self::model`], algebraically folding an explicit aperiodic
     /// intergenic Markov null `P_ig^(k)` with weight `lambda` into
     /// `codon_llr` and `transition_llr` at build time (zero hot-loop cost).
-    /// When `ig` is `None`, `ig.bp() < MIN_IG_BP`, or `lambda == 0.0`,
+    /// When `ig` is `None`, `ig.valid_transitions() < MIN_IG_BP`, or `lambda == 0.0`,
     /// returns [`Self::model`] identically.
     pub fn model_with_ig(&self, ig: Option<&IntergenicCounts>, lambda: f64) -> CodingModel {
         let mut model = self.model();
         let Some(ig) = ig else {
             return model;
         };
-        if ig.bp() < MIN_IG_BP || lambda == 0.0 {
+        if ig.valid_transitions() < MIN_IG_BP || lambda == 0.0 {
             return model;
         }
         let tb = self.background.iter().sum::<u64>() as f64 + N_HEXAMERS as f64;
@@ -2164,7 +2219,8 @@ mod tests {
         for k in [2usize, 3usize] {
             let mut ig = IntergenicCounts::new(k);
             ig.add_segment(&ef.bases, 0, ef.bases.len());
-            assert_eq!(ig.bp(), seq.len());
+            let expected_valid = (21 - k) + (27 - k); // split by "NN" at [21..23]
+            assert_eq!(ig.valid_transitions(), expected_valid, "k={k}");
             // Reference direct count across both strands
             let k1 = k + 1;
             let n_states = 1usize << (2 * k1);
@@ -2226,7 +2282,7 @@ mod tests {
         for k in [2usize, 3usize] {
             let mut ig = IntergenicCounts::new(k);
             ig.add_segment(&big_enc.bases, 0, big_enc.bases.len());
-            assert!(ig.bp() >= MIN_IG_BP);
+            assert!(ig.valid_transitions() >= MIN_IG_BP);
             let lam = 0.5;
             let m_ig = hc2.model_with_ig(Some(&ig), lam);
             let got = m_ig.score_span_encoded(&test_seq, 0, 24);
@@ -2250,5 +2306,57 @@ mod tests {
             assert_eq!(m_base.codon_llr, zero_lam.codon_llr);
             assert_eq!(m_base.transition_llr, zero_lam.transition_llr);
         }
+    }
+
+    #[test]
+    fn intergenic_valid_transitions_boundary_and_ambiguous() {
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let gen_dna = |n: usize, rng: &mut u64| -> Encoded {
+            let s: Vec<u8> = (0..n)
+                .map(|_| {
+                    *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    b"ACGT"[((*rng >> 33) & 3) as usize]
+                })
+                .collect();
+            Encoded::new(&s)
+        };
+        let coding_seq = gen_dna(900, &mut rng);
+        let mut hc = HexamerCounts::new();
+        hc.add_background_both_strands(&coding_seq);
+        hc.add_coding_encoded(&coding_seq, 0, 900);
+        let base_m = hc.model();
+
+        // 1. 50 kb all-N segment yields 0 valid transitions and never triggers.
+        let all_n = Encoded::new(&vec![b'N'; 50_000]);
+        let mut ig_n = IntergenicCounts::new(2);
+        ig_n.add_segment(&all_n.bases, 0, all_n.bases.len());
+        assert_eq!(ig_n.valid_transitions(), 0);
+        let m_n = hc.model_with_ig(Some(&ig_n), 0.5);
+        assert_eq!(m_n.codon_llr, base_m.codon_llr);
+        assert_eq!(m_n.transition_llr, base_m.transition_llr);
+
+        // 2. Short segments < 3 bp (for k = 2) yield 0 valid transitions.
+        let short = Encoded::new(b"AC");
+        let mut ig_short = IntergenicCounts::new(2);
+        ig_short.add_segment(&short.bases, 0, 0);
+        ig_short.add_segment(&short.bases, 0, 1);
+        ig_short.add_segment(&short.bases, 0, 2);
+        assert_eq!(ig_short.valid_transitions(), 0);
+
+        // 3. Exact 19,999 vs 20,000 boundary (k = 2: 20,001 bp vs 20,002 bp clean).
+        let below_seq = gen_dna(MIN_IG_BP + 1, &mut rng);
+        let at_seq = gen_dna(MIN_IG_BP + 2, &mut rng);
+        let mut ig_below = IntergenicCounts::new(2);
+        ig_below.add_segment(&below_seq.bases, 0, below_seq.bases.len());
+        assert_eq!(ig_below.valid_transitions(), MIN_IG_BP - 1);
+        let m_below = hc.model_with_ig(Some(&ig_below), 0.5);
+        assert_eq!(m_below.codon_llr, base_m.codon_llr);
+        assert_eq!(m_below.transition_llr, base_m.transition_llr);
+
+        let mut ig_at = IntergenicCounts::new(2);
+        ig_at.add_segment(&at_seq.bases, 0, at_seq.bases.len());
+        assert_eq!(ig_at.valid_transitions(), MIN_IG_BP);
+        let m_at = hc.model_with_ig(Some(&ig_at), 0.5);
+        assert_ne!(m_at.transition_llr, base_m.transition_llr);
     }
 }

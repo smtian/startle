@@ -1030,6 +1030,7 @@ fn train_masked(
         adjacency: pairs,
         overlap_limit: limit,
         typical_share,
+        intergenic: ig_counts.filter(|ig| ig.valid_transitions() >= crate::coding::MIN_IG_BP),
         eb_prior: None,
         comment: None,
     };
@@ -1042,7 +1043,7 @@ fn train_masked(
 /// Build an executable [`Model`] from exported [`TrainedModel`] sufficient
 /// statistics.
 fn build_model(trained: &TrainedModel, code: &GeneticCode, max_orf_codons: usize) -> Model {
-    let coding = trained.hexamers.model();
+    let coding = trained.hexamers.model_with_ig(trained.intergenic.as_ref(), crate::coding::IG_NULL_LAMBDA);
     let bg_stops = trained.hexamers.bg_stop_probs(code);
     let coding_start_mass = trained.hexamers.coding_start_mass(code);
     build_model_with_coding(trained, code, max_orf_codons, coding, bg_stops, coding_start_mass)
@@ -3099,6 +3100,51 @@ mod tests {
             assert_eq!(a.gene, b.gene);
             assert!((a.score - b.score).abs() < 1e-11, "{} vs {}", a.score, b.score);
         }
+    }
+
+    #[test]
+    fn saved_model_roundtrip_with_active_intergenic_matches_prediction() {
+        let code = GeneticCode::new(11).unwrap();
+        let mut state = 19u64;
+        let (mut seq, _) = synthetic_genome(&mut state);
+        // Append >= 24 kb of 6-frame stop-dense intergenic DNA (stops in all 6 frames every 18 bp)
+        // so valid k=2 transitions exceed MIN_IG_BP (20,000) with zero spurious CDS inside the spacer.
+        let unit = b"TTAATTAACTAGTCATGA";
+        for _ in 0..1_350 {
+            seq.extend_from_slice(unit);
+        }
+        let features = Features::full();
+        let pred = predict(&[&seq], &code, features, DEFAULT_MAX_ROUNDS);
+        let trained = pred.model.as_ref().expect("trained model");
+        let ig = trained.intergenic.as_ref().expect("expected active intergenic counts");
+        assert!(ig.valid_transitions() >= crate::coding::MIN_IG_BP, "valid_transitions={}", ig.valid_transitions());
+
+        // Confirm IG folding actually changed coding scores relative to raw hexamers.
+        let m_no_ig = trained.hexamers.model();
+        let m_with_ig = trained.hexamers.model_with_ig(Some(ig), crate::coding::IG_NULL_LAMBDA);
+        assert!(
+            (0..crate::coding::N_HEXAMERS).any(|h| m_no_ig.transition_llr(h) != m_with_ig.transition_llr(h)),
+            "expected IG folding to alter transition_llr"
+        );
+
+        // Save -> verify v2 header -> reload -> predict -> byte-identical GFF.
+        let mut buf = Vec::new();
+        trained.to_writer(&mut buf).unwrap();
+        let txt = String::from_utf8(buf.clone()).unwrap();
+        assert!(txt.starts_with("startle-model v2\n"));
+        let loaded = TrainedModel::from_reader(std::io::BufReader::new(buf.as_slice())).unwrap();
+        assert_eq!(loaded.intergenic.as_ref(), Some(ig));
+
+        let replay = predict_with_model(&[&seq], &loaded).unwrap();
+        let genes_d: Vec<_> = pred.genes[0].iter().map(|s| s.gene.clone()).collect();
+        let scores_d: Vec<_> = pred.genes[0].iter().map(|s| s.score).collect();
+        let genes_r: Vec<_> = replay.genes[0].iter().map(|s| s.gene.clone()).collect();
+        let scores_r: Vec<_> = replay.genes[0].iter().map(|s| s.score).collect();
+        let mut gff_direct = Vec::new();
+        let mut gff_reload = Vec::new();
+        crate::output::write_gff_genes(&mut gff_direct, "c1", &genes_d, Some(&scores_d)).unwrap();
+        crate::output::write_gff_genes(&mut gff_reload, "c1", &genes_r, Some(&scores_r)).unwrap();
+        assert_eq!(gff_direct, gff_reload, "direct vs save/reload GFF must be byte-identical");
     }
 
     #[test]

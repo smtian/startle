@@ -1169,6 +1169,7 @@ fn run_stage1_em(
     let mut prev_ll = f64::NEG_INFINITY;
     let mut iters = 0usize;
     let mut final_ll = f64::NEG_INFINITY;
+    let mut converged = false;
     let mut terms0 = [0.0f64; S0_LEN];
     let mut m0_rpair = [[[1.0f64; 25]; MOTIF_W / 2]; S0_LEN];
 
@@ -1257,6 +1258,7 @@ fn run_stage1_em(
         let avg_ll = (sum_ll_d_bg + sum_lm) / n_f;
         final_ll = avg_ll;
         if it > 0 && (avg_ll - prev_ll).abs() < tol {
+            converged = true;
             break;
         }
         prev_ll = avg_ll;
@@ -1300,7 +1302,120 @@ fn run_stage1_em(
         }
     }
 
+    if !converged && n > 0 {
+        final_ll = eval_stage1_ll(packed, total_d_obs, &pi, &theta0, &tau0, &phi0, &phi_bg, &bd);
+    }
+
     Stage1State { pi, theta0, tau0, phi0, phi_bg, bd, r0: r0_buf, avg_ll: final_ll, iters }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_stage1_ll(
+    packed: &[PackedUp],
+    total_d_obs: &[[f64; 4]; DISTAL_LEN],
+    pi: &[f64; 2],
+    theta0: &[[f64; 4]; MOTIF_W],
+    tau0: &[f64; S0_LEN],
+    phi0: &[[f64; 4]; PROX_LEN],
+    phi_bg: &[[f64; 4]; PROX_LEN],
+    bd: &[[f64; 4]; DISTAL_LEN],
+) -> f64 {
+    let mut sum_ll_d_bg = 0.0f64;
+    for p in 0..DISTAL_LEN {
+        for b in 0..4 {
+            sum_ll_d_bg += total_d_obs[p][b] * bd[p][b].ln();
+        }
+    }
+    let mut m0_rpair = [[[1.0f64; 25]; MOTIF_W / 2]; S0_LEN];
+    fill_motif_ratio_pair_tables(&mut m0_rpair, theta0, bd, S0_START);
+    let mut p0_tbl = [[1.0f64; 5]; PROX_LEN];
+    let mut p1_tbl = [[1.0f64; 5]; PROX_LEN];
+    p0_tbl[0][4] = pi[0];
+    p1_tbl[0][4] = pi[1];
+    for p in 0..PROX_LEN {
+        let s0 = if p == 0 { pi[0] } else { 1.0 };
+        let s1 = if p == 0 { pi[1] } else { 1.0 };
+        for b in 0..4 {
+            p0_tbl[p][b] = s0 * phi0[p][b];
+            p1_tbl[p][b] = s1 * phi_bg[p][b];
+        }
+    }
+    let mut sum_lm = 0.0f64;
+    for pk in packed {
+        let xb = &pk.bases;
+        let pr = &pk.pairs;
+        let b32 = xb[DISTAL_LEN] as usize;
+        let b33 = xb[DISTAL_LEN + 1] as usize;
+        let b34 = xb[DISTAL_LEN + 2] as usize;
+        let p0 = p0_tbl[0][b32] * p0_tbl[1][b33] * p0_tbl[2][b34];
+        let p1 = p1_tbl[0][b32] * p1_tbl[1][b33] * p1_tbl[2][b34];
+        let mut sum0 = 0.0f64;
+        for (s, rp) in m0_rpair.iter().enumerate() {
+            let off = S0_START + s;
+            sum0 += tau0[s]
+                * rp[0][pr[off] as usize]
+                * rp[1][pr[off + 2] as usize]
+                * rp[2][pr[off + 4] as usize];
+        }
+        sum_lm += (p0 * sum0 + p1).ln();
+    }
+    (sum_ll_d_bg + sum_lm) / packed.len() as f64
+}
+
+fn eval_stage3_ll(
+    packed: &[PackedUp],
+    total_d_obs: &[[f64; 4]; DISTAL_LEN],
+    state: &Stage3State,
+) -> f64 {
+    let mut sum_ll_d_bg = 0.0f64;
+    for p in 0..DISTAL_LEN {
+        for b in 0..4 {
+            sum_ll_d_bg += total_d_obs[p][b] * state.bd[p][b].ln();
+        }
+    }
+    let mut m0_rpair = [[[1.0f64; 25]; MOTIF_W / 2]; S0_LEN];
+    let mut m1_rpair = [[[1.0f64; 25]; MOTIF_W / 2]; S1_LEN];
+    fill_motif_ratio_pair_tables(&mut m0_rpair, &state.theta0, &state.bd, S0_START);
+    fill_motif_ratio_pair_tables(&mut m1_rpair, &state.theta1, &state.bd, S1_START);
+    let mut p_tbl = [[[1.0f64; 5]; PROX_LEN]; 3];
+    for c in 0..3 {
+        p_tbl[c][0][4] = state.pi[c];
+        for p in 0..PROX_LEN {
+            let sc = if p == 0 { state.pi[c] } else { 1.0 };
+            for b in 0..4 {
+                p_tbl[c][p][b] = sc * state.phi[c][p][b];
+            }
+        }
+    }
+    let mut sum_lm = 0.0f64;
+    for pk in packed {
+        let xb = &pk.bases;
+        let pr = &pk.pairs;
+        let b32 = xb[DISTAL_LEN] as usize;
+        let b33 = xb[DISTAL_LEN + 1] as usize;
+        let b34 = xb[DISTAL_LEN + 2] as usize;
+        let p0 = p_tbl[0][0][b32] * p_tbl[0][1][b33] * p_tbl[0][2][b34];
+        let p1 = p_tbl[1][0][b32] * p_tbl[1][1][b33] * p_tbl[1][2][b34];
+        let p2 = p_tbl[2][0][b32] * p_tbl[2][1][b33] * p_tbl[2][2][b34];
+        let mut sum0 = 0.0f64;
+        for (s, rp) in m0_rpair.iter().enumerate() {
+            let off = S0_START + s;
+            sum0 += state.tau0[s]
+                * rp[0][pr[off] as usize]
+                * rp[1][pr[off + 2] as usize]
+                * rp[2][pr[off + 4] as usize];
+        }
+        let mut sum1 = 0.0f64;
+        for (s, rp) in m1_rpair.iter().enumerate() {
+            let off = S1_START + s;
+            sum1 += state.tau1[s]
+                * rp[0][pr[off] as usize]
+                * rp[1][pr[off + 2] as usize]
+                * rp[2][pr[off + 4] as usize];
+        }
+        sum_lm += (p0 * sum0 + p1 * sum1 + p2).ln();
+    }
+    (sum_ll_d_bg + sum_lm) / packed.len() as f64
 }
 
 /// Run Stage-3 3-class M1 fused E+M (no pi_2 floor clamp) with position-dependent
@@ -1510,6 +1625,10 @@ fn run_stage3_em(
         }
     }
 
+    if !converged && n > 0 {
+        final_ll = eval_stage3_ll(packed, total_d_obs, &state);
+    }
+
     state.avg_ll = final_ll;
     state.converged = converged;
     state
@@ -1692,6 +1811,11 @@ impl ContextStats {
 
     /// Add `other`'s counts into `self`, aligning mixture classes by expected
     /// log-likelihood so matching motifs pool together.
+    ///
+    /// **M1-v2 fallback contract**: this intentionally does not attempt
+    /// heuristic merging of shifted M1-v2 motifs. It clears `self.m1` and
+    /// `self.m1_diag` to `None`, falling back to the pooled fixed-position
+    /// 2-class mixture counts (`classes`).
     pub fn merge(&mut self, other: &Self) {
         for (a, b) in self.chosen.iter_mut().zip(&other.chosen) {
             for i in 0..4 {
@@ -1715,6 +1839,7 @@ impl ContextStats {
         }
         self.n_chosen += other.n_chosen;
         self.m1 = None;
+        self.m1_diag = None;
         self.legacy_v1 = self.legacy_v1 && other.legacy_v1;
         if self.classes.is_empty() || other.classes.is_empty() {
             if self.classes.is_empty() {
@@ -1777,9 +1902,14 @@ impl ContextStats {
 
     /// Update a copy of these prior stats with new observations from `obs`
     /// (`ContextCounts`) by running MAP-EM to convergence.
+    ///
+    /// **M1-v2 fallback contract**: this clears `m1` and `m1_diag` to `None`
+    /// on the returned copy and adapts the fixed-position 2-class mixture
+    /// counts (`classes`) in place, preserving `self.legacy_v1`.
     pub fn adapt_with(&self, obs: &ContextCounts) -> Self {
         let mut out = self.clone();
         out.m1 = None;
+        out.m1_diag = None;
         for (a, b) in out.chosen.iter_mut().zip(&obs.chosen) {
             for i in 0..4 {
                 a[i] += b[i];
@@ -2417,8 +2547,10 @@ impl ContextCounts {
             let best_s3 = if winner_race.converged {
                 winner_race
             } else {
-                let prev = winner_race.avg_ll;
-                run_stage3_em(&packed, &total_d_obs, winner_race, STAGE3_FINISH_ITER, EM_FAST_TOL, prev)
+                // Pass NEG_INFINITY because `winner_race.avg_ll` was recomputed
+                // on the post-M-step parameters; passing it as `prev_ll` would
+                // trivially satisfy `|avg_ll - prev_ll| < tol` on iteration 0.
+                run_stage3_em(&packed, &total_d_obs, winner_race, STAGE3_FINISH_ITER, EM_FAST_TOL, f64::NEG_INFINITY)
             };
             let (final_iters_a, final_iters_b, final_l3_a, final_l3_b) = if best_is_a {
                 (best_s3.iters, iters_b, best_s3.avg_ll, l3_b_race)
@@ -3133,5 +3265,85 @@ mod tests {
         assert_eq!(warm_diag.bic_gain, cold_diag.bic_gain);
         assert_eq!(warm_diag.bic_thresh, cold_diag.bic_thresh);
         assert_ne!(warm_diag.seed_m0, "AAAAAA");
+    }
+
+    #[test]
+    fn em_max_iter_likelihood_matches_final_params() {
+        let mut packed = Vec::with_capacity(64);
+        for i in 0..64usize {
+            let mut win = [0u8; LEN];
+            for (p, slot) in win[..UP].iter_mut().enumerate() {
+                *slot = ((i + p * 3) % 4) as u8;
+            }
+            if i < 32 {
+                win[22..28].copy_from_slice(&[0, 0, 2, 2, 0, 2]);
+            } else {
+                win[6..12].copy_from_slice(&[3, 3, 0, 3, 0, 3]);
+            }
+            packed.push(PackedUp::from_window(&win));
+        }
+        let mut total_d_obs = [[0.0f64; 4]; DISTAL_LEN];
+        for pk in &packed {
+            for p in 0..DISTAL_LEN {
+                total_d_obs[p][pk.bases[p] as usize] += 1.0;
+            }
+        }
+        let uni4 = [0.25f64; 4];
+        let mut theta0 = [[0.10f64; 4]; MOTIF_W];
+        let mut theta1 = [[0.10f64; 4]; MOTIF_W];
+        for j in 0..MOTIF_W {
+            theta0[j][[0, 0, 2, 2, 0, 2][j]] = 0.70;
+            theta1[j][[3, 3, 0, 3, 0, 3][j]] = 0.70;
+        }
+        let tau0 = [1.0 / S0_LEN as f64; S0_LEN];
+        let tau1 = [1.0 / S1_LEN as f64; S1_LEN];
+        let s1 = run_stage1_em(
+            &packed,
+            &total_d_obs,
+            [0.6, 0.4],
+            theta0,
+            tau0,
+            [uni4; PROX_LEN],
+            [uni4; PROX_LEN],
+            [uni4; DISTAL_LEN],
+            1,
+            1e-12,
+        );
+        let exact_s1 = eval_stage1_ll(&packed, &total_d_obs, &s1.pi, &s1.theta0, &s1.tau0, &s1.phi0, &s1.phi_bg, &s1.bd);
+        assert!((s1.avg_ll - exact_s1).abs() < 1e-12, "stage1: {} vs {}", s1.avg_ll, exact_s1);
+
+        let s3 = run_stage3_em(&packed, &total_d_obs, init_stage3_state(packed.len(), &s1, theta1, tau1), 1, 1e-12, f64::NEG_INFINITY);
+        assert!(!s3.converged);
+        let exact_s3 = eval_stage3_ll(&packed, &total_d_obs, &s3);
+        assert!((s3.avg_ll - exact_s3).abs() < 1e-12, "stage3: {} vs {}", s3.avg_ll, exact_s3);
+    }
+
+    #[test]
+    fn merge_and_adapt_clear_m1_contract() {
+        let mut counts = ContextCounts::new();
+        for i in 0..240usize {
+            let mut win = [0u8; LEN];
+            for (k, slot) in win.iter_mut().enumerate() {
+                *slot = ((i + k * 3 + 1) % 4) as u8;
+            }
+            if i < 120 {
+                win[22..28].copy_from_slice(&[0, 0, 2, 2, 0, 2]);
+            } else {
+                win[5..11].copy_from_slice(&[3, 3, 0, 3, 0, 3]);
+            }
+            let rival = [1u8; LEN];
+            counts.add_windows(&[win, rival], 0);
+        }
+        let (_m, mut st) = counts.fit_stats(None, 2);
+        assert!(st.m1.is_some(), "expected M1 params on 240-gene synthetic fixture");
+        let adapted = st.adapt_with(&counts);
+        assert!(adapted.m1.is_none());
+        assert!(adapted.m1_diag.is_none());
+        assert_eq!(adapted.legacy_v1, st.legacy_v1);
+
+        let other = st.clone();
+        st.merge(&other);
+        assert!(st.m1.is_none());
+        assert!(st.m1_diag.is_none());
     }
 }
