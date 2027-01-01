@@ -801,6 +801,7 @@ fn estimate_typical_share_refs(coding: &CodingModel, code: &GeneticCode, prepare
 /// predicted them, with the start scores it predicted with (all genes if
 /// `None`), and centred on all genes (or
 /// uncentred when `features.generative` is active).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn train(
     bg: &HexamerCounts,
@@ -812,7 +813,7 @@ fn train(
     learn: bool,
     prev: Option<Previous>,
 ) -> (Model, TrainedModel) {
-    train_masked(bg, code, prepared, genes, extra, features, learn, prev, None)
+    train_masked(bg, code, prepared, genes, extra, features, learn, prev, None, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -826,6 +827,7 @@ fn train_masked(
     learn: bool,
     prev: Option<Previous>,
     mask: Option<&[bool]>,
+    allow_warm: bool,
 ) -> (Model, TrainedModel) {
     let learn_starts = features.start_prior && learn;
     let learn_context = features.context && learn;
@@ -900,10 +902,13 @@ fn train_masked(
     let length_probe = if features.length && learn { lengths.model() } else { LengthModel::flat() };
     let generative_active = features.generative && learn && length_probe.params().is_some() && pairs.apart_pairs() >= adjacency::MIN_PAIRS;
     let classes = if features.context_mix { UPSTREAM_CLASSES } else { 1 };
+    let prev_m1 = if allow_warm { prev.and_then(|p| p.model.context.m1_params()) } else { None };
+    let prev_m1_meta = if allow_warm { prev.and_then(|p| p.model.context.m1_warm_meta()) } else { None };
     let (context, context_stats) = match ctx {
         None => (ContextModel::flat(), None),
         Some((sure, all)) => {
-            let (m, st) = sure.fit_stats((!generative_active).then_some(&all), classes);
+            let (m, st) =
+                sure.fit_stats_warm((!generative_active).then_some(&all), classes, prev_m1.as_ref(), prev_m1_meta);
             (m, Some(st))
         }
     };
@@ -1285,7 +1290,10 @@ where
     let mut scores: Vec<StartScores> = vec![Vec::new(); prepared.len()];
     for round in 0..max_rounds {
         let previous = prev.as_ref().map(|model| Previous { model, start_scores: &prev_scores });
-        let (model, trained) = train(&bg, code, prepared, &genes, &extra, features, round > 0, previous);
+        // Context-learning round 0 (round == 1) does an initial cold-start fit;
+        // round 1 (round == 2) re-runs full Stage 1 + 15-round Seed A/B race + BIC
+        // after the gene set stabilizes; round 2+ (round >= 3) warm-starts.
+        let (model, trained) = train_masked(&bg, code, prepared, &genes, &extra, features, round > 0, previous, None, round >= 3);
         let next: Vec<Vec<Scored>> = if threads > 1 && prepared.len() > 1 {
             let pairs: Vec<(Vec<Scored>, StartScores)> = crate::parallel::map_weighted(&weights, threads, |i| {
                 let p = &prepared[i];
@@ -1562,6 +1570,7 @@ pub fn predict_with_options(
                     true,
                     previous,
                     Some(&is_host),
+                    true,
                 );
                 let host_results: Vec<(Vec<Scored>, StartScores)> =
                     crate::parallel::map_weighted(&host_weights, threads, |k| {

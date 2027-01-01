@@ -26,6 +26,20 @@ use crate::starts::StartCounts;
 const HEADER: &str = "startle-model v1";
 const BANK_HEADER: &str = "startle-bank v1";
 
+/// Legacy `v1` context window geometry (30 bp upstream + 15 bp downstream).
+const CTX_UP_V1: usize = 30;
+const CTX_LEN_V1: usize = 45;
+const CTX_PAD_V1: usize = CTX_UP - CTX_UP_V1;
+
+/// Context section wire version for backwards-compatible deserialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextWire {
+    /// Legacy 30-bp fixed-position PWM (`context ...`, `CTX_LEN = 45`).
+    V1Legacy30,
+    /// Current 35-bp M1-v2 window (`context_v2 ...`, `CTX_LEN = 50`).
+    V2M1,
+}
+
 /// Largest total accepted for a list of counts in a file: up to it `f64`, in
 /// which the models are computed, holds every integer exactly.
 const MAX_TOTAL: u64 = 1 << f64::MANTISSA_DIGITS;
@@ -637,8 +651,26 @@ impl TrainedModel {
 
         match &self.context {
             None => writeln!(w, "context none")?,
-            Some(ctx) => {
+            Some(ctx) if ctx.legacy_v1 => {
                 writeln!(w, "context {} {} {:.17e}", ctx.n_chosen, ctx.classes.len(), ctx.offset)?;
+                for row in &ctx.chosen[CTX_PAD_V1..] {
+                    writeln!(w, "{} {} {} {}", row[0], row[1], row[2], row[3])?;
+                }
+                for row in &ctx.upstream[CTX_PAD_V1..] {
+                    writeln!(w, "{} {} {} {}", row[0], row[1], row[2], row[3])?;
+                }
+                for row in &ctx.downstream[CTX_PAD_V1..] {
+                    writeln!(w, "{} {} {} {}", row[0], row[1], row[2], row[3])?;
+                }
+                for (share, slots) in &ctx.classes {
+                    writeln!(w, "class {share:.17e}")?;
+                    for row in &slots[CTX_PAD_V1..] {
+                        writeln!(w, "{:.17e} {:.17e} {:.17e} {:.17e}", row[0], row[1], row[2], row[3])?;
+                    }
+                }
+            }
+            Some(ctx) => {
+                writeln!(w, "context {} {} {:.17e} v2", ctx.n_chosen, ctx.classes.len(), ctx.offset)?;
                 for row in &ctx.chosen {
                     writeln!(w, "{} {} {} {}", row[0], row[1], row[2], row[3])?;
                 }
@@ -683,6 +715,13 @@ impl TrainedModel {
                 "eb_prior {:.17e} {:.17e} {:.17e} {:.17e}",
                 eb.hexamer_transitions, eb.starts_genes, eb.context_genes, eb.structure_genes
             )?;
+        }
+        if let Some(m1) = self.context.as_ref().and_then(|c| c.m1.as_ref()) {
+            write!(w, "m1v2 {} {}", u8::from(m1.has_c1), crate::context::M1Params::variant_code(m1.variant))?;
+            for v in m1.to_floats() {
+                write!(w, " {v:.17e}")?;
+            }
+            writeln!(w)?;
         }
         Ok(())
     }
@@ -802,9 +841,11 @@ impl TrainedModel {
             None
         } else {
             let cp: Vec<&str> = cline.split_whitespace().collect();
-            if cp.len() != 4 || cp[0] != "context" {
-                bail!("invalid context line: {cline:?}");
-            }
+            let wire = match (cp.first().copied(), cp.len()) {
+                (Some("context"), 4) => ContextWire::V1Legacy30,
+                (Some("context"), 5) if cp[4] == "v2" => ContextWire::V2M1,
+                _ => bail!("invalid context line: {cline:?}"),
+            };
             let n_chosen = parse_count(cp[1], "context")? as u64;
             let n_classes: usize = cp[2].parse()?;
             if n_classes != 0 && n_classes != UPSTREAM_CLASSES {
@@ -814,17 +855,25 @@ impl TrainedModel {
             if !offset.is_finite() {
                 bail!("context: invalid offset {offset}");
             }
-            let chosen = read_u64_rows4(&mut r, &mut line, CTX_LEN)?;
-            let upstream = read_u64_rows4(&mut r, &mut line, CTX_LEN)?;
-            let downstream = read_u64_rows4(&mut r, &mut line, CTX_LEN)?;
+            let (raw_len, raw_up, pad, legacy_v1) = match wire {
+                ContextWire::V1Legacy30 => (CTX_LEN_V1, CTX_UP_V1, CTX_PAD_V1, true),
+                ContextWire::V2M1 => (CTX_LEN, CTX_UP, 0, false),
+            };
+            let mut chosen = vec![[0u64; 4]; pad];
+            chosen.extend(read_u64_rows4(&mut r, &mut line, raw_len)?);
+            let mut upstream = vec![[0u64; 4]; pad];
+            upstream.extend(read_u64_rows4(&mut r, &mut line, raw_len)?);
+            let mut downstream = vec![[0u64; 4]; pad];
+            downstream.extend(read_u64_rows4(&mut r, &mut line, raw_len)?);
             let mut classes = Vec::with_capacity(n_classes);
             for _ in 0..n_classes {
                 let sh_line = next(&mut r, &mut line)?;
                 let share = parse_amount(strip_key(&sh_line, "class")?, "class")?;
-                let slots = read_f64_rows4(&mut r, &mut line, CTX_UP)?;
+                let mut slots = vec![[0.0f64; 4]; pad];
+                slots.extend(read_f64_rows4(&mut r, &mut line, raw_up)?);
                 classes.push((share, slots));
             }
-            Some(ContextStats { chosen, upstream, downstream, n_chosen, classes, offset })
+            Some(ContextStats { chosen, upstream, downstream, n_chosen, classes, offset, m1: None, m1_diag: None, legacy_v1 })
         };
 
         let aline = next(&mut r, &mut line)?;
@@ -870,6 +919,7 @@ impl TrainedModel {
         let adjacency = AdjacencyCounts::from_raw(bins, pairs, sum_x, strands, all_pairs, overlaps, apart, apart_sum);
 
         let mut eb_prior = None;
+        let mut m1_parsed = None;
         loop {
             let tail = next(&mut r, &mut line)?;
             if let Some(rest) = tail.strip_prefix("eb_prior ") {
@@ -883,6 +933,22 @@ impl TrainedModel {
                     context_genes: p[2],
                     structure_genes: p[3],
                 });
+            } else if let Some(rest) = tail.strip_prefix("m1v2 ") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() != 2 + crate::context::M1Params::N_FLOATS {
+                    bail!("invalid m1v2 line: expected {} fields, got {}", 2 + crate::context::M1Params::N_FLOATS, parts.len());
+                }
+                let has_c1 = match parts[0] {
+                    "0" => false,
+                    "1" => true,
+                    _ => bail!("invalid m1v2 has_c1 flag: {:?}", parts[0]),
+                };
+                let variant: u8 = parts[1].parse()?;
+                let floats: Vec<f64> = parts[2..].iter().map(|s| s.parse::<f64>().map_err(anyhow::Error::from)).collect::<Result<_>>()?;
+                m1_parsed = Some(
+                    crate::context::M1Params::from_raw(has_c1, variant, &floats)
+                        .ok_or_else(|| anyhow::anyhow!("invalid m1v2 parameters"))?,
+                );
             } else if let Some(rest) = tail.strip_prefix("checksum ") {
                 let expected = parse_crc32(rest)?;
                 let actual = r.finish_crc();
@@ -896,6 +962,10 @@ impl TrainedModel {
             }
         }
 
+        let mut context = context;
+        if let (Some(ctx), Some(m1)) = (context.as_mut(), m1_parsed) {
+            ctx.m1 = Some(Box::new(m1));
+        }
         Ok(TrainedModel {
             table,
             features,
