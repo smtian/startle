@@ -955,30 +955,89 @@ fn train_masked(
         let mut ig = crate::coding::IntergenicCounts::new(crate::coding::IG_NULL_ORDER);
         let buf = crate::coding::IG_NULL_BUFFER_BP;
         let mut intervals: Vec<(usize, usize)> = Vec::new();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        let mut wrap_bases: Vec<u8> = Vec::new();
         for (i, (p, gs)) in prepared.iter().zip(genes).enumerate() {
             if mask.is_some_and(|m| !m[i]) {
                 continue;
             }
+            let bases = &p.enc[0].bases;
             intervals.clear();
-            intervals.extend(gs.iter().map(|s| (s.gene.left, s.gene.right)));
-            intervals.sort_unstable();
-            let mut prev = 0usize;
-            for &(a, b) in &intervals {
-                if a <= prev {
-                    prev = prev.max(b);
-                } else {
-                    let ig_a = if prev > 0 { prev + buf } else { 0 };
-                    let ig_b = a.saturating_sub(buf);
-                    if ig_b > ig_a {
-                        ig.add_segment(&p.enc[0].bases, ig_a, ig_b);
-                    }
-                    prev = b;
+            if let Some(n) = p.circle {
+                // Map gene spans onto the circle [0, n) so unrolled padding is
+                // never counted as intergenic DNA and origin-spanning genes split cleanly.
+                if n == 0 {
+                    continue;
                 }
-            }
-            let ig_a = if prev > 0 { prev + buf } else { 0 };
-            let ig_b = p.seq.len();
-            if ig_b > ig_a {
-                ig.add_segment(&p.enc[0].bases, ig_a, ig_b);
+                for s in gs {
+                    let a = s.gene.left % n;
+                    let len = (s.gene.right - s.gene.left).min(n);
+                    let b = a + len;
+                    if b <= n {
+                        intervals.push((a, b));
+                    } else {
+                        intervals.push((a, n));
+                        intervals.push((0, b - n));
+                    }
+                }
+                intervals.sort_unstable();
+                merged.clear();
+                for &(a, b) in &intervals {
+                    if let Some(last) = merged.last_mut()
+                        && a <= last.1
+                    {
+                        last.1 = last.1.max(b);
+                    } else {
+                        merged.push((a, b));
+                    }
+                }
+                if merged.is_empty() {
+                    // No genes on the circle: count each position once across the origin.
+                    let k = crate::coding::IG_NULL_ORDER;
+                    wrap_bases.clear();
+                    wrap_bases.extend_from_slice(&bases[..n]);
+                    wrap_bases.extend_from_slice(&bases[..k.min(n)]);
+                    ig.add_segment(&wrap_bases, 0, wrap_bases.len());
+                } else {
+                    for w in merged.windows(2) {
+                        let ig_a = w[0].1 + buf;
+                        let ig_b = w[1].0.saturating_sub(buf);
+                        if ig_b > ig_a {
+                            ig.add_segment(bases, ig_a, ig_b);
+                        }
+                    }
+                    // Wrap-around gap from last gene end across the origin to first gene start.
+                    let last_b = merged.last().unwrap().1;
+                    let first_a = merged[0].0;
+                    let gap_len = (n - last_b) + first_a;
+                    if gap_len > 2 * buf {
+                        wrap_bases.clear();
+                        wrap_bases.extend_from_slice(&bases[last_b..n]);
+                        wrap_bases.extend_from_slice(&bases[..first_a]);
+                        ig.add_segment(&wrap_bases, buf, gap_len - buf);
+                    }
+                }
+            } else {
+                intervals.extend(gs.iter().map(|s| (s.gene.left, s.gene.right)));
+                intervals.sort_unstable();
+                let mut prev = 0usize;
+                for &(a, b) in &intervals {
+                    if a <= prev {
+                        prev = prev.max(b);
+                    } else {
+                        let ig_a = if prev > 0 { prev + buf } else { 0 };
+                        let ig_b = a.saturating_sub(buf);
+                        if ig_b > ig_a {
+                            ig.add_segment(bases, ig_a, ig_b);
+                        }
+                        prev = b;
+                    }
+                }
+                let ig_a = if prev > 0 { prev + buf } else { 0 };
+                let ig_b = p.seq.len();
+                if ig_b > ig_a {
+                    ig.add_segment(bases, ig_a, ig_b);
+                }
             }
         }
         ig
@@ -3145,6 +3204,30 @@ mod tests {
         crate::output::write_gff_genes(&mut gff_direct, "c1", &genes_d, Some(&scores_d)).unwrap();
         crate::output::write_gff_genes(&mut gff_reload, "c1", &genes_r, Some(&scores_r)).unwrap();
         assert_eq!(gff_direct, gff_reload, "direct vs save/reload GFF must be byte-identical");
+    }
+
+    #[test]
+    fn circular_intergenic_counts_are_cut_independent() {
+        let code = GeneticCode::new(11).unwrap();
+        let mut state = 23u64;
+        let (mut seq, _) = synthetic_genome(&mut state);
+        let unit = b"TTAATTAACTAGTCATGA";
+        for _ in 0..1_350 {
+            seq.extend_from_slice(unit);
+        }
+        let n = seq.len();
+        let opts = GenomicsOptions { topology: orfs::Topology::Circular, ..GenomicsOptions::default() };
+        let base = predict_with_options(&[&seq], &code, Features::full(), DEFAULT_MAX_ROUNDS, opts);
+        let ig_base = base.model.as_ref().unwrap().intergenic.as_ref().expect("expected active circular IG");
+        assert!(ig_base.valid_transitions() >= crate::coding::MIN_IG_BP);
+
+        // Rotate across a coding region and inside the spacer; IG counts must match identically.
+        for turn in [17usize, n / 2] {
+            let rotated = [&seq[turn..], &seq[..turn]].concat();
+            let pred = predict_with_options(&[&rotated], &code, Features::full(), DEFAULT_MAX_ROUNDS, opts);
+            let ig_rot = pred.model.as_ref().unwrap().intergenic.as_ref().expect("expected active circular IG");
+            assert_eq!(ig_rot, ig_base, "circular IG counts changed at rotation {turn}");
+        }
     }
 
     #[test]

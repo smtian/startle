@@ -108,12 +108,15 @@ impl TrainedBank {
         cw.finish_crc()
     }
 
-    /// Serialize the bank in the compact binary `STBK\x01` format into an owned
-    /// byte buffer (little-endian counts and IEEE-754 `f64`s with a trailing
-    /// IEEE CRC32 checksum).
+    /// Serialize the bank in the compact binary format into an owned byte buffer
+    /// (little-endian counts and IEEE-754 `f64`s with a trailing IEEE CRC32
+    /// checksum). Uses `STBK\x01` when all members are legacy v1 models, or
+    /// `STBK\x02` when any member carries v2 context, M1-v2, or intergenic stats.
     pub fn to_binary_vec(&self) -> Result<Vec<u8>> {
+        let v2 = self.models.iter().any(|(_, m)| m.uses_v2_wire());
+        let magic = if v2 { BINARY_BANK_MAGIC_V2 } else { BINARY_BANK_MAGIC };
         let mut buf = Vec::with_capacity(self.models.len().saturating_mul(68 * 1024).min(8 * 1024 * 1024));
-        buf.extend_from_slice(BINARY_BANK_MAGIC);
+        buf.extend_from_slice(magic);
         let mut bank_flags = 0u8;
         if self.comment.is_some() {
             bank_flags |= 0x01;
@@ -133,7 +136,7 @@ impl TrainedBank {
         }
         for (name, m) in &self.models {
             write_bin_str(&mut buf, name)?;
-            m.write_binary(&mut buf)?;
+            m.write_binary(&mut buf, v2)?;
         }
         let mut crc = flate2::Crc::new();
         crc.update(&buf);
@@ -141,22 +144,27 @@ impl TrainedBank {
         Ok(buf)
     }
 
-    /// Serialize the bank in the compact binary `STBK\x01` format (little-endian
-    /// counts and IEEE-754 `f64`s with a trailing IEEE CRC32 checksum). Pair with
-    /// [`crate::compress::Writer`] (e.g. `.bank.bin.zst`) for small size and
-    /// fast loading; auto-detected by [`Self::from_reader`] and [`Self::from_bytes`].
+    /// Serialize the bank in the compact binary `STBK\x01`/`STBK\x02` format
+    /// (little-endian counts and IEEE-754 `f64`s with a trailing IEEE CRC32
+    /// checksum). Pair with [`crate::compress::Writer`] (e.g. `.bank.bin.zst`)
+    /// for small size and fast loading; auto-detected by [`Self::from_reader`]
+    /// and [`Self::from_bytes`].
     pub fn to_binary_writer<W: Write>(&self, w: &mut W) -> Result<()> {
         let buf = self.to_binary_vec()?;
         w.write_all(&buf)?;
         Ok(())
     }
 
-    /// Deserialize a bank from uncompressed `STBK\x01` binary bytes, verifying
-    /// its trailing IEEE CRC32 checksum and all count/range invariants.
+    /// Deserialize a bank from uncompressed `STBK\x01` or `STBK\x02` binary bytes,
+    /// verifying its trailing IEEE CRC32 checksum and all count/range invariants.
     pub fn from_binary_bytes(data: &[u8]) -> Result<Self> {
-        if data.len() < BINARY_BANK_MAGIC.len() + 1 + 4 + 4 || !data.starts_with(BINARY_BANK_MAGIC) {
+        let v2 = if data.len() >= BINARY_BANK_MAGIC.len() + 1 + 4 + 4 && data.starts_with(BINARY_BANK_MAGIC) {
+            false
+        } else if data.len() >= BINARY_BANK_MAGIC_V2.len() + 1 + 4 + 4 && data.starts_with(BINARY_BANK_MAGIC_V2) {
+            true
+        } else {
             bail!("invalid binary model bank header");
-        }
+        };
         let (payload, cs_bytes) = data.split_at(data.len() - 4);
         let expected_crc = u32::from_le_bytes(cs_bytes.try_into().expect("4 bytes"));
         let mut crc = flate2::Crc::new();
@@ -183,7 +191,7 @@ impl TrainedBank {
         let mut models = Vec::with_capacity(n.min(1024));
         for _ in 0..n {
             let name = r.read_string()?;
-            let model = TrainedModel::read_binary(&mut r)?;
+            let model = TrainedModel::read_binary(&mut r, v2)?;
             models.push((name, model));
         }
         if !r.is_empty() {
@@ -193,9 +201,10 @@ impl TrainedBank {
     }
 
     pub fn from_reader<R: BufRead>(mut r: R) -> Result<Self> {
+        let is_bin = |b: &[u8]| b.starts_with(BINARY_BANK_MAGIC) || b.starts_with(BINARY_BANK_MAGIC_V2);
         let peek = r.fill_buf()?;
         if peek.len() >= BINARY_BANK_MAGIC.len() {
-            if peek.starts_with(BINARY_BANK_MAGIC) {
+            if is_bin(peek) {
                 let mut data = Vec::new();
                 r.read_to_end(&mut data)?;
                 return Self::from_binary_bytes(&data);
@@ -212,7 +221,7 @@ impl TrainedBank {
             }
             n += got;
         }
-        if n == BINARY_BANK_MAGIC.len() && &head == BINARY_BANK_MAGIC {
+        if n == BINARY_BANK_MAGIC.len() && is_bin(&head) {
             let mut data = head.to_vec();
             r.read_to_end(&mut data)?;
             return Self::from_binary_bytes(&data);
@@ -333,7 +342,7 @@ impl TrainedBank {
     /// verification.
     pub fn from_bytes_threads(bytes: &[u8], threads: usize) -> Result<Self> {
         let data = crate::compress::decompress_bytes(bytes)?;
-        if data.starts_with(BINARY_BANK_MAGIC) {
+        if data.starts_with(BINARY_BANK_MAGIC) || data.starts_with(BINARY_BANK_MAGIC_V2) {
             return Self::from_binary_bytes(&data);
         }
         if threads > 1 && !cfg!(target_arch = "wasm32") {
@@ -343,15 +352,15 @@ impl TrainedBank {
     }
 
     /// As [`Self::from_reader`], parsing member models in parallel across up to
-    /// `threads` worker threads (for text banks; binary `STBK\x01` banks already
-    /// deserialize in a few milliseconds on one thread).
+    /// `threads` worker threads (for text banks; binary `STBK\x01`/`STBK\x02`
+    /// banks already deserialize in a few milliseconds on one thread).
     pub fn from_reader_threads<R: BufRead>(mut r: R, threads: usize) -> Result<Self> {
         if threads <= 1 || cfg!(target_arch = "wasm32") {
             return Self::from_reader(r);
         }
         let mut data = Vec::new();
         r.read_to_end(&mut data)?;
-        if data.starts_with(BINARY_BANK_MAGIC) {
+        if data.starts_with(BINARY_BANK_MAGIC) || data.starts_with(BINARY_BANK_MAGIC_V2) {
             return Self::from_binary_bytes(&data);
         }
         Self::from_plain_bytes_parallel(&data, threads)
@@ -748,9 +757,12 @@ impl TrainedModel {
         cw.finish_crc()
     }
 
+    fn uses_v2_wire(&self) -> bool {
+        self.intergenic.is_some() || self.context.as_ref().is_some_and(|c| !c.legacy_v1 || c.m1.is_some())
+    }
+
     fn write_body<W: Write>(&self, w: &mut W) -> Result<()> {
-        let is_v2 = self.intergenic.is_some()
-            || self.context.as_ref().is_some_and(|c| !c.legacy_v1 || c.m1.is_some());
+        let is_v2 = self.uses_v2_wire();
         writeln!(w, "{}", if is_v2 { HEADER_V2 } else { HEADER_V1 })?;
         if let Some(c) = &self.comment {
             write_comment(w, c)?;
@@ -1180,7 +1192,7 @@ impl TrainedModel {
         })
     }
 
-    fn write_binary(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn write_binary(&self, out: &mut Vec<u8>, v2: bool) -> Result<()> {
         let coding = self.hexamers.coding_counts();
         let background = self.hexamers.background_counts();
         let max_hex = coding.iter().chain(background.iter()).copied().max().unwrap_or(0);
@@ -1223,6 +1235,24 @@ impl TrainedModel {
             | (u16::from(f.generative) << 7)
             | (u16::from(f.stopfree) << 8);
         out.extend_from_slice(&fbits.to_le_bytes());
+
+        let ctx_v2 = self.context.as_ref().is_some_and(|c| !c.legacy_v1);
+        let m1_opt = self.context.as_ref().and_then(|c| c.m1.as_ref());
+        if v2 {
+            let mut ext_flags = 0u8;
+            if self.intergenic.is_some() {
+                ext_flags |= 0x01;
+            }
+            if ctx_v2 {
+                ext_flags |= 0x02;
+            }
+            if m1_opt.is_some() {
+                ext_flags |= 0x04;
+            }
+            out.push(ext_flags);
+        } else {
+            debug_assert!(self.intergenic.is_none() && !ctx_v2 && m1_opt.is_none());
+        }
 
         if let Some(c) = &self.comment {
             write_bin_str(out, c)?;
@@ -1278,11 +1308,12 @@ impl TrainedModel {
         out.extend_from_slice(&lsq.to_le_bytes());
 
         if let Some(ctx) = &self.context {
+            let pad = if !v2 || ctx.legacy_v1 { CTX_PAD_V1 } else { 0 };
             out.extend_from_slice(&ctx.n_chosen.to_le_bytes());
             out.push(ctx.classes.len() as u8);
             out.extend_from_slice(&ctx.offset.to_le_bytes());
             for grid in [&ctx.chosen, &ctx.upstream, &ctx.downstream] {
-                for row in grid {
+                for row in &grid[pad..] {
                     for &v in row {
                         out.extend_from_slice(&v.to_le_bytes());
                     }
@@ -1290,7 +1321,7 @@ impl TrainedModel {
             }
             for (share, slots) in &ctx.classes {
                 out.extend_from_slice(&share.to_le_bytes());
-                for row in slots {
+                for row in &slots[pad..] {
                     for &v in row {
                         out.extend_from_slice(&v.to_le_bytes());
                     }
@@ -1323,10 +1354,26 @@ impl TrainedModel {
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
+        if v2 {
+            if let Some(m1) = m1_opt {
+                out.push(u8::from(m1.has_c1));
+                out.push(crate::context::M1Params::variant_code(m1.variant));
+                for v in m1.to_floats() {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            if let Some(ig) = &self.intergenic {
+                out.push(ig.order() as u8);
+                out.extend_from_slice(&(ig.valid_transitions() as u64).to_le_bytes());
+                for &c in ig.counts_slice() {
+                    out.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+        }
         Ok(())
     }
 
-    fn read_binary(r: &mut BinReader<'_>) -> Result<Self> {
+    fn read_binary(r: &mut BinReader<'_>, v2: bool) -> Result<Self> {
         let flags = r.read_u8()?;
         let width_bits = flags & 0xc0;
         if width_bits == 0xc0 {
@@ -1350,6 +1397,21 @@ impl TrainedModel {
             generative: fbits & (1 << 7) != 0,
             stopfree: fbits & (1 << 8) != 0,
         };
+        let ext_flags = if v2 {
+            let ef = r.read_u8()?;
+            if ef & !0x07 != 0 {
+                bail!("unsupported binary model extension flags {ef:#x}");
+            }
+            if flags & 0x08 == 0 && ef & 0x06 != 0 {
+                bail!("binary model has context extension flags {ef:#x} without context");
+            }
+            ef
+        } else {
+            0
+        };
+        let has_ig = ext_flags & 0x01 != 0;
+        let ctx_v2 = ext_flags & 0x02 != 0;
+        let has_m1 = ext_flags & 0x04 != 0;
         let comment = if flags & 0x20 != 0 { Some(r.read_string()?) } else { None };
         let overlap_limit = if flags & 0x02 != 0 {
             let l = r.read_u32()? as usize;
@@ -1434,7 +1496,12 @@ impl TrainedModel {
         let lsq = r.read_amount("length")?;
         let length = LengthCounts::from_raw(ln, lsum, lsq);
 
-        let context = if flags & 0x08 != 0 {
+        let mut context = if flags & 0x08 != 0 {
+            let (raw_len, raw_up, pad, legacy_v1) = if ctx_v2 {
+                (CTX_LEN, CTX_UP, 0, false)
+            } else {
+                (CTX_LEN_V1, CTX_UP_V1, CTX_PAD_V1, true)
+            };
             let n_chosen = r.read_count("context")? as u64;
             let n_classes = r.read_u8()? as usize;
             if n_classes != 0 && n_classes != UPSTREAM_CLASSES {
@@ -1445,8 +1512,9 @@ impl TrainedModel {
                 bail!("context: invalid offset {offset}");
             }
             let read_u64_grid4 = |r: &mut BinReader<'_>| -> Result<Vec<[u64; 4]>> {
-                let mut rows = Vec::with_capacity(CTX_LEN);
-                for _ in 0..CTX_LEN {
+                let mut rows = vec![[0u64; 4]; pad];
+                rows.reserve(raw_len);
+                for _ in 0..raw_len {
                     let row = [r.read_u64()?, r.read_u64()?, r.read_u64()?, r.read_u64()?];
                     check_total(&row, "context")?;
                     rows.push(row);
@@ -1459,8 +1527,9 @@ impl TrainedModel {
             let mut classes = Vec::with_capacity(n_classes);
             for _ in 0..n_classes {
                 let share = r.read_amount("class")?;
-                let mut slots = Vec::with_capacity(CTX_UP);
-                for _ in 0..CTX_UP {
+                let mut slots = vec![[0.0f64; 4]; pad];
+                slots.reserve(raw_up);
+                for _ in 0..raw_up {
                     slots.push([
                         r.read_amount("class")?,
                         r.read_amount("class")?,
@@ -1470,7 +1539,7 @@ impl TrainedModel {
                 }
                 classes.push((share, slots));
             }
-            Some(ContextStats { chosen, upstream, downstream, n_chosen, classes, offset })
+            Some(ContextStats { chosen, upstream, downstream, n_chosen, classes, offset, m1: None, m1_diag: None, legacy_v1 })
         } else {
             None
         };
@@ -1518,6 +1587,49 @@ impl TrainedModel {
             None
         };
 
+        if has_m1 {
+            let has_c1 = match r.read_u8()? {
+                0 => false,
+                1 => true,
+                x => bail!("invalid binary m1v2 has_c1 flag {x}"),
+            };
+            let variant = r.read_u8()?;
+            let mut floats = Vec::with_capacity(crate::context::M1Params::N_FLOATS);
+            for _ in 0..crate::context::M1Params::N_FLOATS {
+                floats.push(r.read_f64()?);
+            }
+            let m1 = crate::context::M1Params::from_raw(has_c1, variant, &floats)
+                .ok_or_else(|| anyhow::anyhow!("invalid binary m1v2 parameters"))?;
+            if let Some(ctx) = context.as_mut() {
+                ctx.m1 = Some(Box::new(m1));
+            }
+        }
+
+        let intergenic = if has_ig {
+            let order = r.read_u8()? as usize;
+            if order != 2 && order != 3 {
+                bail!("invalid binary intergenic order {order} (expected 2 or 3)");
+            }
+            let valid_transitions = r.read_count("intergenic")?;
+            let n_states = 1usize << (2 * (order + 1));
+            let mut counts = Vec::with_capacity(n_states);
+            let mut total = 0u64;
+            for _ in 0..n_states {
+                let c = r.read_u64()?;
+                total = total.checked_add(c).ok_or_else(|| anyhow::anyhow!("intergenic count overflow"))?;
+                if total > MAX_TOTAL {
+                    bail!("intergenic counts total exceeds exact f64 range");
+                }
+                counts.push(c);
+            }
+            Some(
+                IntergenicCounts::from_raw(order, valid_transitions, &counts)
+                    .ok_or_else(|| anyhow::anyhow!("invalid binary intergenic parameters"))?,
+            )
+        } else {
+            None
+        };
+
         Ok(TrainedModel {
             table,
             features,
@@ -1531,6 +1643,7 @@ impl TrainedModel {
             adjacency,
             overlap_limit,
             typical_share,
+            intergenic,
             eb_prior,
             comment,
         })
@@ -2496,8 +2609,21 @@ mod tests {
 
         let mut without_ig = base;
         without_ig.intergenic = None;
-        let mut m_missing = with_ig;
+        let mut m_missing = with_ig.clone();
         m_missing.merge(&without_ig).unwrap();
         assert!(m_missing.intergenic.is_none(), "Some + None IG merge must clear to None");
+
+        // 5. Binary STBK\x02 bank roundtrip preserves intergenic counts and canonical crc32.
+        let bank_v2 = TrainedBank {
+            comment: Some("stbk-v2".into()),
+            gc_window: None,
+            models: vec![("with_ig".into(), with_ig)],
+        };
+        let mut bin_v2 = Vec::new();
+        bank_v2.to_binary_writer(&mut bin_v2).unwrap();
+        assert!(bin_v2.starts_with(BINARY_BANK_MAGIC_V2));
+        let rt_v2 = TrainedBank::from_bytes(&bin_v2).unwrap();
+        assert_eq!(rt_v2.crc32(), bank_v2.crc32());
+        assert_eq!(rt_v2.models[0].1.intergenic.as_ref(), Some(&ig2));
     }
 }
